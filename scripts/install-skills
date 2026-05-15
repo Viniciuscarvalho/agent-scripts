@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+HUB="${SKILLS_HUB:-$HOME/skills}"
+
+usage() {
+  printf 'Usage: %s [--force]\n' "$(basename "$0")" >&2
+  printf '\n' >&2
+  printf 'Links skills from the current repo into %s.\n' "$HUB" >&2
+  printf 'Both Claude (~/.claude/skills) and Codex (~/.codex/skills) read from there.\n' >&2
+  printf '\n' >&2
+  printf 'Options:\n' >&2
+  printf '  --force   Overwrite existing symlinks in the hub\n' >&2
+  exit 2
+}
+
+force=false
+for arg in "$@"; do
+  case "$arg" in
+    --force) force=true ;;
+    --help|-h) usage ;;
+    *) printf 'Unknown option: %s\n' "$arg" >&2; usage ;;
+  esac
+done
+
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+if [ -z "$repo_root" ]; then
+  printf 'Error: not inside a git repository\n' >&2
+  exit 1
+fi
+
+skills_dir="$repo_root/skills"
+if [ ! -d "$skills_dir" ]; then
+  printf 'Error: no skills/ directory found in %s\n' "$repo_root" >&2
+  exit 1
+fi
+
+skill_dirs=()
+while IFS= read -r -d '' entry; do
+  skill_dirs+=("$entry")
+done < <(find "$skills_dir" -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
+
+if [ "${#skill_dirs[@]}" -eq 0 ]; then
+  printf 'No skills found in %s\n' "$skills_dir" >&2
+  exit 1
+fi
+
+validate_skills=$(command -v validate-skills 2>/dev/null || true)
+if [ -z "$validate_skills" ]; then
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  validate_skills="$script_dir/validate-skills"
+fi
+
+if [ -x "$validate_skills" ]; then
+  if ! (cd "$repo_root" && "$validate_skills" >/dev/null 2>&1); then
+    printf 'Skill validation failed. Run validate-skills for details.\n' >&2
+    (cd "$repo_root" && "$validate_skills") || true
+    exit 1
+  fi
+else
+  printf 'Warning: validate-skills not found, skipping validation\n' >&2
+fi
+
+mkdir -p "$HUB"
+
+conflicts=()
+for skill_path in "${skill_dirs[@]}"; do
+  name=$(basename "$skill_path")
+  target="$HUB/$name"
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    conflicts+=("$name")
+  fi
+done
+
+if [ "${#conflicts[@]}" -gt 0 ] && [ "$force" = false ]; then
+  printf 'Error: the following skills already exist in %s:\n' "$HUB" >&2
+  for name in "${conflicts[@]}"; do
+    existing=$(readlink "$HUB/$name" 2>/dev/null || echo "(not a symlink)")
+    printf '  %s -> %s\n' "$name" "$existing" >&2
+  done
+  printf '\nRun with --force to overwrite.\n' >&2
+  exit 1
+fi
+
+installed=()
+for skill_path in "${skill_dirs[@]}"; do
+  name=$(basename "$skill_path")
+  target="$HUB/$name"
+  if [ -L "$target" ] && [ "$force" = true ]; then
+    rm "$target"
+  fi
+  ln -s "$skill_path" "$target"
+  installed+=("$name")
+done
+
+printf 'Installed %d skill(s) from %s into %s:\n' "${#installed[@]}" "$repo_root" "$HUB"
+for name in "${installed[@]}"; do
+  printf '  %s\n' "$name"
+done
